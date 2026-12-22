@@ -6,6 +6,7 @@ approvals, and turn processing; all symbols here are internal and not part of th
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import dataclasses as _dc
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -96,6 +97,12 @@ from ..tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResul
 from ..tracing import Span, SpanError, agent_span, get_current_trace, task_span, turn_span
 from ..tracing.config import include_task_and_turn_spans
 from ..tracing.model_tracing import get_model_tracing_impl
+from ..tracing.provider import (
+    _notify_model_call_end,
+    _notify_model_call_start,
+    _reset_runner_agent_span,
+    _start_runner_agent_span,
+)
 from ..tracing.span_data import AgentSpanData, TaskSpanData
 from ..usage import (
     Usage,
@@ -1207,6 +1214,7 @@ async def start_streaming(
         )
 
         current_span: Span[AgentSpanData] | None = None
+        runner_span_token: contextvars.Token[Any] | None = None
         if run_state is not None and run_state._current_agent is not None:
             current_agent = run_state._current_agent
         else:
@@ -1543,6 +1551,9 @@ async def start_streaming(
                     output_type=output_type_name,
                 )
                 current_span.start(mark_as_current=True)
+                token = _start_runner_agent_span(current_span)
+                if runner_span_token is None:
+                    runner_span_token = token
 
             if is_resumed_state and run_state is not None and run_state._current_step is not None:
                 if isinstance(run_state._current_step, NextStepInterruption):
@@ -2534,6 +2545,7 @@ async def start_streaming(
                     logger, "Failed to dispose computers after streamed run", error
                 )
             finally:
+                _reset_runner_agent_span(runner_span_token)
                 if current_span is not None:
                     current_span.finish(reset_current=True)
                 if current_task_span is not None:
@@ -2708,6 +2720,7 @@ async def _run_llm_start_hooks(
     context_wrapper: RunContextWrapper[TContext],
     filtered: ModelInputData,
 ) -> None:
+    _notify_model_call_start()
     await gather_with_cancel(
         _start_if_active(
             hooks.on_llm_start, context_wrapper, public_agent, filtered.instructions, filtered.input
@@ -3073,6 +3086,7 @@ async def run_single_turn_streamed(
         session, context_wrapper, compaction_input_digests, final_response, reasoning_item_id_policy
     )
     context_wrapper.usage.add(final_response.usage)
+    _notify_model_call_end(final_response.usage)
 
     if server_conversation_tracker is not None:
         # Streaming uses the same rewind helper, so a successful retry must restore delivered
@@ -3432,6 +3446,7 @@ async def get_new_response(
         reasoning_item_id_policy,
     )
     context_wrapper.usage.add(new_response.usage)
+    _notify_model_call_end(new_response.usage)
 
     if not defer_llm_end_hooks:
         await gather_with_cancel(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 import threading
@@ -17,7 +18,7 @@ from ..logger import log_model_and_tool_action_error, logger
 from .config import TracingConfig
 from .processor_interface import TracingProcessor
 from .scope import Scope
-from .span_data import FunctionSpanData
+from .span_data import AgentSpanData, FunctionSpanData
 from .spans import NoOpSpan, Span, SpanImpl, TSpanData
 from .traces import NoOpTrace, Trace, TraceImpl
 
@@ -263,6 +264,63 @@ def _function_tool_id_callback(span: Span[FunctionSpanData]) -> Callable[[str], 
                 logger.error("Error in trace processor during on_function_tool_call_id")
 
     return notify
+
+
+# The agent span that the runner started for the current agent. Manual agent_span()
+# calls never set it, so the agent-level callbacks below skip them.
+_runner_agent_span: contextvars.ContextVar[Span[AgentSpanData] | None] = contextvars.ContextVar(
+    "openai_agents_runner_agent_span", default=None
+)
+
+
+def _notify_agent_processors(
+    span: Span[AgentSpanData] | None, method_name: str, *args: Any
+) -> None:
+    if (
+        span is None
+        or not isinstance(span, SpanImpl)
+        or span.ended_at is not None
+        or not isinstance(span._processor, SynchronousMultiTracingProcessor)
+    ):
+        return
+    base = getattr(TracingProcessor, method_name)
+    for processor in span._processor._processors:
+        try:
+            cls = type(processor)
+            if issubclass(cls, TracingProcessor) and getattr(cls, method_name) is not base:
+                getattr(processor, method_name)(span, *args)
+        except Exception:
+            logger.error("Error in trace processor during %s", method_name)
+
+
+def _start_runner_agent_span(span: Span[AgentSpanData]) -> contextvars.Token[Any]:
+    """Mark `span` as the runner's agent span and send `on_agent_run_start`."""
+    token = _runner_agent_span.set(span)
+    _notify_agent_processors(span, "on_agent_run_start")
+    return token
+
+
+def _reset_runner_agent_span(token: contextvars.Token[Any] | None) -> None:
+    if token is None:
+        return
+    try:
+        _runner_agent_span.reset(token)
+    except ValueError:
+        # The token came from another context, for example after a streamed run
+        # moved between tasks. Clear the value instead.
+        _runner_agent_span.set(None)
+
+
+def _notify_model_call_start() -> None:
+    _notify_agent_processors(_runner_agent_span.get(), "on_model_call_start")
+
+
+def _notify_model_call_end(usage: Any) -> None:
+    _notify_agent_processors(_runner_agent_span.get(), "on_model_call_end", usage)
+
+
+def _notify_local_tool_start() -> None:
+    _notify_agent_processors(_runner_agent_span.get(), "on_local_tool_start")
 
 
 class TraceProvider(ABC):

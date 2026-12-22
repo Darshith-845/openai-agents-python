@@ -2,7 +2,8 @@ import abc
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from .span_data import FunctionSpanData
+    from ..usage import Usage
+    from .span_data import AgentSpanData, FunctionSpanData
     from .spans import Span
     from .traces import Trace
 
@@ -104,6 +105,43 @@ class TracingProcessor(abc.ABC):
         Match by span. A guardrail or approval can stop the tool from running.
         After approval, a new span can have the same call ID. This callback
         excludes manual spans, other kinds of tools and runs with tracing disabled.
+        """
+        return None
+
+    def on_agent_run_start(self, span: "Span[AgentSpanData]") -> None:
+        """Receive the agent span when the runner starts it, before the agent does any work.
+
+        Override this method on a `TracingProcessor` subclass to opt in. Use it to
+        set up per-agent counters, so an agent that makes no calls reports zero.
+        On resume it fires before approved tools run, even when `on_agent_start`
+        hooks do not. It excludes manual `agent_span()` calls and runs with tracing
+        disabled.
+        """
+        return None
+
+    def on_model_call_start(self, span: "Span[AgentSpanData]") -> None:
+        """Receive the runner's agent span just before it calls the model.
+
+        Override this method on a `TracingProcessor` subclass to opt in. The
+        callback carries no prompt or instructions.
+        """
+        return None
+
+    def on_model_call_end(self, span: "Span[AgentSpanData]", usage: "Usage") -> None:
+        """Receive the runner's agent span and the usage of one model response.
+
+        Override this method on a `TracingProcessor` subclass to opt in. The
+        callback carries no output. Do not change `usage`, because the runner
+        adds it to the run's totals.
+        """
+        return None
+
+    def on_local_tool_start(self, span: "Span[AgentSpanData]") -> None:
+        """Receive the runner's agent span just before it runs a local tool.
+
+        Local tools are function, computer, shell, local shell, apply patch and
+        custom tools. Override this method on a `TracingProcessor` subclass to opt
+        in. The callback carries no tool object, arguments or results.
         """
         return None
 
