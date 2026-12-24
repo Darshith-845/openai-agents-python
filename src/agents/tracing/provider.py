@@ -169,13 +169,12 @@ class SynchronousMultiTracingProcessor(TracingProcessor):
                 cls = type(processor)
                 if issubclass(cls, TracingProcessor) and getattr(cls, method_name) is not base:
                     getattr(processor, method_name)(target, exception_type)
-            except Exception as e:
-                log_model_and_tool_action_error(
-                    logger,
-                    f"Error in trace processor during {method_name}",
-                    e,
-                    diagnostic_extra=partial(_processor_diagnostic_extra, processor),
-                )
+            except (Exception, asyncio.CancelledError):
+                # Same guard as the agent callbacks: this synchronous callback can observe a
+                # cancelled export, and that must not replace the exception that is unwinding.
+                # A real cancellation of the run is still the exception being reported.
+                with suppress(Exception, asyncio.CancelledError):
+                    logger.error("Error in trace processor during %s", method_name)
 
     def on_trace_end(self, trace: Trace) -> None:
         """

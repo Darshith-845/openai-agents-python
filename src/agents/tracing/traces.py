@@ -575,8 +575,10 @@ class TraceImpl(Trace):
         if exc_type is GeneratorExit:
             _finish_on_generator_exit(self)
         else:
-            self._report_exception(exc_val)
-            self.finish(reset_current=True)
+            try:
+                self._report_exception(exc_val)
+            finally:
+                self.finish(reset_current=True)
 
     def _report_exception(self, exception: BaseException | None) -> None:
         exception_type = _reportable_exception_type(exception)

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import abc
+import asyncio
 import contextvars
+from contextlib import suppress
 from typing import Any, Generic, TypeVar
 
 from typing_extensions import TypedDict
@@ -48,14 +50,16 @@ def _reportable_exception_type(
 def _notify_exception(
     processor: Any, method_name: str, target: Any, exception_type: type[BaseException]
 ) -> None:
-    # Reporting must never replace the exception that is already unwinding.
+    # Reporting must never replace the exception that is already unwinding, including
+    # when a processor observes a cancelled export, as the agent callbacks guard against.
     callback = getattr(processor, method_name, None)
     if callback is None:
         return
     try:
         callback(target, exception_type)
-    except Exception:
-        logger.error("Error in trace processor during %s", method_name)
+    except (Exception, asyncio.CancelledError):
+        with suppress(Exception, asyncio.CancelledError):
+            logger.error("Error in trace processor during %s", method_name)
 
 
 def report_span_exception(span: Span[Any] | None, exception: BaseException | None) -> None:
@@ -410,8 +414,10 @@ class SpanImpl(Span[TSpanData]):
         if exc_type is GeneratorExit:
             _finish_on_generator_exit(self)
         else:
-            self._report_exception(exc_val)
-            self.finish(reset_current=True)
+            try:
+                self._report_exception(exc_val)
+            finally:
+                self.finish(reset_current=True)
 
     def _report_exception(self, exception: BaseException | None) -> None:
         exception_type = _reportable_exception_type(exception)

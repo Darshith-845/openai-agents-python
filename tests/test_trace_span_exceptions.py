@@ -17,6 +17,7 @@ from agents import (
     Runner,
     custom_span,
     function_tool,
+    get_current_trace,
     trace,
 )
 from agents.exceptions import _mark_error_data_redacted
@@ -37,6 +38,7 @@ class ExceptionRecorder(SpanProcessorForTests):
         self.span_exceptions: list[tuple[str, type[BaseException]]] = []
         self.trace_exceptions: list[tuple[str, type[BaseException]]] = []
         self.reported_span_ids: list[str] = []
+        self.trace_ids: list[str] = []
         self.order: list[str] = []
 
     def on_span_exception(self, span: Span[Any], exception_type: type[BaseException]) -> None:
@@ -57,6 +59,7 @@ class ExceptionRecorder(SpanProcessorForTests):
 
     def on_trace_end(self, trace: Trace) -> None:
         super().on_trace_end(trace)
+        self.trace_ids.append(trace.trace_id)
         self.order.append("trace_end")
 
     def span_types_with(self, exception_type: type[BaseException]) -> set[str]:
@@ -380,3 +383,111 @@ def test_only_the_exact_type_is_passed(recorder: ExceptionRecorder) -> None:
 
     assert recorder.span_exceptions == [("custom", PickySubclassError)]
     assert recorder.trace_exceptions == [("typed", PickySubclassError)]
+
+
+class CancelledExportRecorder(SpanProcessorForTests):
+    """A processor whose export was cancelled, as in #6993's counting-callback test."""
+
+    def _cancelled_export(self) -> None:
+        export: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        export.cancel()
+        export.result()
+
+    def on_span_exception(self, span: Span[Any], exception_type: type[BaseException]) -> None:
+        self._cancelled_export()
+
+    def on_trace_exception(self, trace: Trace, exception_type: type[BaseException]) -> None:
+        self._cancelled_export()
+
+
+@pytest.fixture
+def cancelled_export(monkeypatch: pytest.MonkeyPatch) -> ExceptionRecorder:
+    recorder = ExceptionRecorder()
+    provider = DefaultTraceProvider()
+    # The cancelled export comes first: the processors after it must still be called.
+    provider.set_processors([CancelledExportRecorder(), recorder])
+    monkeypatch.setattr(tracing_setup, "GLOBAL_TRACE_PROVIDER", provider)
+    return recorder
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_cancelled_export_in_a_callback_keeps_the_run_error(
+    cancelled_export: ExceptionRecorder, mode: str
+) -> None:
+    error = RuntimeError("model is down")
+
+    async def run_once(agent: Agent[Any]) -> None:
+        if mode == "run_streamed":
+            result = Runner.run_streamed(agent, "hi")
+            async for _ in result.stream_events():
+                pass
+        else:
+            await Runner.run(agent, "hi")
+
+    async def go() -> list[str]:
+        trace_ids: list[str] = []
+        for _ in range(2):
+            agent = Agent(name="failing", model=ScriptedModel([ModelStep(error=error)]))
+            with pytest.raises(RuntimeError) as raised:
+                await run_once(agent)
+            assert raised.value is error
+            # The failed run's trace must not stay current for the next run in this task.
+            assert get_current_trace() is None
+            trace_ids.append(cancelled_export.trace_ids[-1])
+        return trace_ids
+
+    if mode == "run_sync":
+        for _ in range(2):
+            agent = Agent(name="failing", model=ScriptedModel([ModelStep(error=error)]))
+            with pytest.raises(RuntimeError) as raised:
+                Runner.run_sync(agent, "hi")
+            assert raised.value is error
+            assert get_current_trace() is None
+        trace_ids = cancelled_export.trace_ids
+    else:
+        trace_ids = asyncio.run(go())
+
+    assert len(set(trace_ids)) == 2
+    assert cancelled_export.trace_exceptions == [
+        ("Agent workflow", RuntimeError),
+        ("Agent workflow", RuntimeError),
+    ]
+    assert {"agent", "task", "turn"} <= cancelled_export.span_types_with(RuntimeError)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_export_does_not_hide_a_real_cancellation(
+    cancelled_export: ExceptionRecorder,
+) -> None:
+    started = asyncio.Event()
+    task = asyncio.create_task(Runner.run(_blocking_agent(started), "hi"))
+    await started.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert task.cancelled()
+    assert len(cancelled_export.trace_exceptions) == 1
+    assert issubclass(cancelled_export.trace_exceptions[0][1], asyncio.CancelledError)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_export_does_not_hide_a_cancelled_stream(
+    cancelled_export: ExceptionRecorder,
+) -> None:
+    started = asyncio.Event()
+    result = Runner.run_streamed(_blocking_agent(started), "hi")
+
+    async def consume() -> None:
+        async for _ in result.stream_events():
+            pass
+
+    consumer = asyncio.create_task(consume())
+    await started.wait()
+    result.cancel()
+    await consumer
+
+    assert result.is_complete
+    assert len(cancelled_export.trace_exceptions) == 1
+    assert issubclass(cancelled_export.trace_exceptions[0][1], asyncio.CancelledError)
