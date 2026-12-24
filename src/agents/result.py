@@ -1360,9 +1360,7 @@ class RunResultStreaming(RunResultBase):
             and self.current_turn > self.max_turns
             and not self._max_turns_handled
         ):
-            max_turns_exc = self._max_turns_error or MaxTurnsExceeded(
-                f"Max turns ({self.max_turns}) exceeded"
-            )
+            max_turns_exc = MaxTurnsExceeded(f"Max turns ({self.max_turns}) exceeded")
             max_turns_exc.run_data = self._create_error_details()
             self._stored_exception = max_turns_exc
             self._stored_failure_stage = None

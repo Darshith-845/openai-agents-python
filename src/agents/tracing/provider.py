@@ -152,21 +152,23 @@ class SynchronousMultiTracingProcessor(TracingProcessor):
                     diagnostic_extra=partial(_processor_diagnostic_extra, processor),
                 )
 
-    def on_span_exception(self, span: Span[Any], exception: BaseException) -> None:
-        """Pass the exception that ended a span to processors that opted in."""
-        self._notify_exception("on_span_exception", span, exception)
+    def on_span_exception(self, span: Span[Any], exception_type: type[BaseException]) -> None:
+        """Pass the type of the exception that ended a span to processors that opted in."""
+        self._notify_exception("on_span_exception", span, exception_type)
 
-    def on_trace_exception(self, trace: Trace, exception: BaseException) -> None:
-        """Pass the exception that ended a trace to processors that opted in."""
-        self._notify_exception("on_trace_exception", trace, exception)
+    def on_trace_exception(self, trace: Trace, exception_type: type[BaseException]) -> None:
+        """Pass the type of the exception that ended a trace to processors that opted in."""
+        self._notify_exception("on_trace_exception", trace, exception_type)
 
-    def _notify_exception(self, method_name: str, target: Any, exception: BaseException) -> None:
+    def _notify_exception(
+        self, method_name: str, target: Any, exception_type: type[BaseException]
+    ) -> None:
         base = getattr(TracingProcessor, method_name)
         for processor in self._processors:
             try:
                 cls = type(processor)
                 if issubclass(cls, TracingProcessor) and getattr(cls, method_name) is not base:
-                    getattr(processor, method_name)(target, exception)
+                    getattr(processor, method_name)(target, exception_type)
             except Exception as e:
                 log_model_and_tool_action_error(
                     logger,

@@ -28,35 +28,38 @@ class SpanError(TypedDict):
     data: dict[str, Any] | None
 
 
-def _reportable_exception(exception: BaseException | None) -> BaseException | None:
-    """Return the exception to pass to `on_span_exception` / `on_trace_exception`, if any.
+def _reportable_exception_type(
+    exception: BaseException | None,
+) -> type[BaseException] | None:
+    """Return the type to pass to `on_span_exception` / `on_trace_exception`, if any.
 
-    ``GeneratorExit`` is how a closed generator unwinds, not a failure. An error marked
-    as data-redacted must not reach processors, because the runner replaces it with a
-    safe copy before the caller sees it.
+    Only the type is passed, never the exception, because its message and attributes can
+    hold sensitive data. That keeps errors marked as data-redacted safe to report too.
+    ``GeneratorExit`` is how a closed generator unwinds, not a failure.
     """
-    if exception is None or isinstance(exception, GeneratorExit):
+    if exception is None:
         return None
-    from ..exceptions import _is_error_data_redacted
-
-    if _is_error_data_redacted(exception):
+    exception_type = type(exception)
+    if issubclass(exception_type, GeneratorExit):
         return None
-    return exception
+    return exception_type
 
 
-def _notify_exception(processor: Any, method_name: str, target: Any, exception: Any) -> None:
+def _notify_exception(
+    processor: Any, method_name: str, target: Any, exception_type: type[BaseException]
+) -> None:
     # Reporting must never replace the exception that is already unwinding.
     callback = getattr(processor, method_name, None)
     if callback is None:
         return
     try:
-        callback(target, exception)
+        callback(target, exception_type)
     except Exception:
         logger.error("Error in trace processor during %s", method_name)
 
 
 def report_span_exception(span: Span[Any] | None, exception: BaseException | None) -> None:
-    """Tell opted-in processors which exception is ending `span`, before it finishes.
+    """Tell opted-in processors the type of the exception ending `span`, before it finishes.
 
     The runner calls this for spans it finishes by hand while an exception unwinds. Spans
     used as context managers report their own exception on exit. No-op spans do nothing.
@@ -411,16 +414,16 @@ class SpanImpl(Span[TSpanData]):
             self.finish(reset_current=True)
 
     def _report_exception(self, exception: BaseException | None) -> None:
-        exception = _reportable_exception(exception)
+        exception_type = _reportable_exception_type(exception)
         if (
-            exception is None
+            exception_type is None
             or self._exception_reported
             or self._started_at is None
             or self._ended_at is not None
         ):
             return
         self._exception_reported = True
-        _notify_exception(self._processor, "on_span_exception", self, exception)
+        _notify_exception(self._processor, "on_span_exception", self, exception_type)
 
     def set_error(self, error: SpanError) -> None:
         self._error = error

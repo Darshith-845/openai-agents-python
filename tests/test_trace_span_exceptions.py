@@ -30,40 +30,44 @@ MODES = ["run", "run_sync", "run_streamed"]
 
 
 class ExceptionRecorder(SpanProcessorForTests):
-    """Records exceptions the way an OpenTelemetry bridge would set span status."""
+    """Records exception types the way an OpenTelemetry bridge would set error.type."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.span_exceptions: list[tuple[str, BaseException]] = []
-        self.trace_exceptions: list[tuple[str, BaseException]] = []
+        self.span_exceptions: list[tuple[str, type[BaseException]]] = []
+        self.trace_exceptions: list[tuple[str, type[BaseException]]] = []
+        self.reported_span_ids: list[str] = []
         self.order: list[str] = []
 
-    def on_span_exception(self, span: Span[Any], exception: BaseException) -> None:
+    def on_span_exception(self, span: Span[Any], exception_type: type[BaseException]) -> None:
         assert span.ended_at is None
-        self.span_exceptions.append((span.span_data.type, exception))
+        assert isinstance(exception_type, type) and issubclass(exception_type, BaseException)
+        self.span_exceptions.append((span.span_data.type, exception_type))
+        self.reported_span_ids.append(span.span_id)
         self.order.append(f"span_exception:{span.span_data.type}")
 
     def on_span_end(self, span: Span[Any]) -> None:
         super().on_span_end(span)
         self.order.append(f"span_end:{span.span_data.type}")
 
-    def on_trace_exception(self, trace: Trace, exception: BaseException) -> None:
-        self.trace_exceptions.append((trace.name, exception))
+    def on_trace_exception(self, trace: Trace, exception_type: type[BaseException]) -> None:
+        assert isinstance(exception_type, type) and issubclass(exception_type, BaseException)
+        self.trace_exceptions.append((trace.name, exception_type))
         self.order.append("trace_exception")
 
     def on_trace_end(self, trace: Trace) -> None:
         super().on_trace_end(trace)
         self.order.append("trace_end")
 
-    def span_types_with(self, exception: BaseException) -> set[str]:
-        return {kind for kind, error in self.span_exceptions if error is exception}
+    def span_types_with(self, exception_type: type[BaseException]) -> set[str]:
+        return {kind for kind, reported in self.span_exceptions if reported is exception_type}
 
 
 class FailingRecorder(SpanProcessorForTests):
-    def on_span_exception(self, span: Span[Any], exception: BaseException) -> None:
+    def on_span_exception(self, span: Span[Any], exception_type: type[BaseException]) -> None:
         raise RuntimeError("processor broke")
 
-    def on_trace_exception(self, trace: Trace, exception: BaseException) -> None:
+    def on_trace_exception(self, trace: Trace, exception_type: type[BaseException]) -> None:
         raise RuntimeError("processor broke")
 
 
@@ -101,10 +105,10 @@ def test_model_error_reaches_trace_and_runner_spans(recorder: ExceptionRecorder,
         _run(mode, agent)
 
     assert raised.value is error
-    assert recorder.trace_exceptions == [("Agent workflow", error)]
-    assert {"agent", "task", "turn"} <= recorder.span_types_with(error)
-    # Each span reports once, and the exception always comes right before its end.
-    assert len(recorder.span_exceptions) == len(set(map(id, recorder.span_exceptions)))
+    assert recorder.trace_exceptions == [("Agent workflow", RuntimeError)]
+    assert {"agent", "task", "turn"} <= recorder.span_types_with(RuntimeError)
+    # Each span reports once, and the type always comes right before its end.
+    assert len(recorder.reported_span_ids) == len(set(recorder.reported_span_ids))
     for index, event in enumerate(recorder.order):
         if event.startswith("span_exception:"):
             assert recorder.order[index + 1] == "span_end:" + event.split(":", 1)[1]
@@ -134,8 +138,9 @@ def test_max_turns_reports_the_error_the_caller_receives(
     with pytest.raises(MaxTurnsExceeded) as raised:
         _run(mode, agent, max_turns=1)
 
-    assert recorder.trace_exceptions == [("Agent workflow", raised.value)]
-    assert "agent" in recorder.span_types_with(raised.value)
+    assert recorder.trace_exceptions == [("Agent workflow", MaxTurnsExceeded)]
+    assert type(raised.value) is MaxTurnsExceeded
+    assert "agent" in recorder.span_types_with(MaxTurnsExceeded)
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -196,8 +201,8 @@ def _blocking_agent(started: asyncio.Event) -> Agent[Any]:
 def _cancelled_span_types(recorder: ExceptionRecorder) -> set[str]:
     return {
         kind
-        for kind, error in recorder.span_exceptions
-        if isinstance(error, asyncio.CancelledError)
+        for kind, reported in recorder.span_exceptions
+        if issubclass(reported, asyncio.CancelledError)
     }
 
 
@@ -212,11 +217,11 @@ async def test_cancelled_run_reports_cancelled_error(recorder: ExceptionRecorder
         await task
 
     assert len(recorder.trace_exceptions) == 1
-    assert isinstance(recorder.trace_exceptions[0][1], asyncio.CancelledError)
+    assert issubclass(recorder.trace_exceptions[0][1], asyncio.CancelledError)
     cancelled_types = {
         kind
-        for kind, error in recorder.span_exceptions
-        if isinstance(error, asyncio.CancelledError)
+        for kind, reported in recorder.span_exceptions
+        if issubclass(reported, asyncio.CancelledError)
     }
     assert {"agent", "task", "turn"} <= cancelled_types
 
@@ -236,11 +241,11 @@ async def test_cancelled_stream_reports_cancelled_error(recorder: ExceptionRecor
     await consumer
 
     assert len(recorder.trace_exceptions) == 1
-    assert isinstance(recorder.trace_exceptions[0][1], asyncio.CancelledError)
+    assert issubclass(recorder.trace_exceptions[0][1], asyncio.CancelledError)
     assert "agent" in {
         kind
-        for kind, error in recorder.span_exceptions
-        if isinstance(error, asyncio.CancelledError)
+        for kind, reported in recorder.span_exceptions
+        if issubclass(reported, asyncio.CancelledError)
     }
 
 
@@ -256,8 +261,8 @@ def test_manual_trace_and_span_report_base_exceptions(recorder: ExceptionRecorde
             with custom_span("work"):
                 raise error
 
-    assert recorder.span_exceptions == [("custom", error)]
-    assert recorder.trace_exceptions == [("manual", error)]
+    assert recorder.span_exceptions == [("custom", StopRequested)]
+    assert recorder.trace_exceptions == [("manual", StopRequested)]
 
 
 def test_caller_trace_reports_the_run_error_once(recorder: ExceptionRecorder) -> None:
@@ -271,7 +276,7 @@ def test_caller_trace_reports_the_run_error_once(recorder: ExceptionRecorder) ->
     with pytest.raises(RuntimeError):
         asyncio.run(go())
 
-    assert recorder.trace_exceptions == [("outer", error)]
+    assert recorder.trace_exceptions == [("outer", RuntimeError)]
 
 
 def test_generator_exit_and_finished_spans_are_skipped(recorder: ExceptionRecorder) -> None:
@@ -291,7 +296,7 @@ def test_generator_exit_and_finished_spans_are_skipped(recorder: ExceptionRecord
     assert recorder.span_exceptions == []
 
 
-def test_data_redacted_errors_are_not_passed(recorder: ExceptionRecorder) -> None:
+def test_data_redacted_errors_report_their_type(recorder: ExceptionRecorder) -> None:
     error = ValueError("secret")
     _mark_error_data_redacted(error)
 
@@ -300,8 +305,8 @@ def test_data_redacted_errors_are_not_passed(recorder: ExceptionRecorder) -> Non
             with custom_span("work"):
                 raise error
 
-    assert recorder.span_exceptions == []
-    assert recorder.trace_exceptions == []
+    assert recorder.span_exceptions == [("custom", ValueError)]
+    assert recorder.trace_exceptions == [("redacted", ValueError)]
 
 
 def test_processors_that_do_not_opt_in_are_not_called(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -356,5 +361,22 @@ def test_guardrail_tripwire_reports_the_error_the_caller_receives(
     ) as raised:
         _run(mode, agent)
 
-    assert recorder.trace_exceptions == [("Agent workflow", raised.value)]
-    assert "agent" in recorder.span_types_with(raised.value)
+    assert recorder.trace_exceptions == [("Agent workflow", type(raised.value))]
+    assert "agent" in recorder.span_types_with(type(raised.value))
+
+
+class PickySubclassError(RuntimeError):
+    """A subclass, so processors can tell it apart from its base by type alone."""
+
+    def __str__(self) -> str:
+        raise AssertionError("tracing must not read the exception's message")
+
+
+def test_only_the_exact_type_is_passed(recorder: ExceptionRecorder) -> None:
+    with pytest.raises(PickySubclassError):
+        with trace("typed"):
+            with custom_span("work"):
+                raise PickySubclassError("secret detail")
+
+    assert recorder.span_exceptions == [("custom", PickySubclassError)]
+    assert recorder.trace_exceptions == [("typed", PickySubclassError)]

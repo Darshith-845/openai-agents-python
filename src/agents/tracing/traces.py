@@ -13,7 +13,7 @@ from ..logger import logger
 from . import util
 from .processor_interface import TracingProcessor
 from .scope import Scope
-from .spans import _notify_exception, _reportable_exception
+from .spans import _notify_exception, _reportable_exception_type
 
 
 def _finish_on_generator_exit(trace: Trace) -> None:
@@ -389,7 +389,7 @@ class ReattachedTrace(Trace):
 
 
 def report_trace_exception(trace: Trace | None, exception: BaseException | None) -> None:
-    """Tell opted-in processors which exception is ending `trace`, before it finishes.
+    """Tell opted-in processors the type of the exception ending `trace`, before it finishes.
 
     Only traces that send `on_trace_end` report one, so reattached and no-op traces skip it.
     """
@@ -579,11 +579,11 @@ class TraceImpl(Trace):
             self.finish(reset_current=True)
 
     def _report_exception(self, exception: BaseException | None) -> None:
-        exception = _reportable_exception(exception)
-        if exception is None or self._exception_reported or not self._started:
+        exception_type = _reportable_exception_type(exception)
+        if exception_type is None or self._exception_reported or not self._started:
             return
         self._exception_reported = True
-        _notify_exception(self._processor, "on_trace_exception", self, exception)
+        _notify_exception(self._processor, "on_trace_exception", self, exception_type)
 
     def export(self) -> dict[str, Any] | None:
         return {

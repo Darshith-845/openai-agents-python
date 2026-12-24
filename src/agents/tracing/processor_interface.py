@@ -147,8 +147,8 @@ class TracingProcessor(abc.ABC):
         """
         return None
 
-    def on_span_exception(self, span: "Span[Any]", exception: BaseException) -> None:
-        """Receive the exception that ended a span, just before `on_span_end`.
+    def on_span_exception(self, span: "Span[Any]", exception_type: "type[BaseException]") -> None:
+        """Receive the type of the exception that ended a span, just before `on_span_end`.
 
         Override this method on a `TracingProcessor` subclass to opt in, for example to
         set an error status or an `error.type` attribute. It fires when an exception
@@ -158,21 +158,21 @@ class TracingProcessor(abc.ABC):
         It fires at most once per span, never for `GeneratorExit`, and never for a span
         that is already finished. Runs with tracing disabled have no spans to report.
 
-        The SDK does not store the exception on the span or add it to the export. Its
-        message can hold model or tool data, so treat it as sensitive. Errors whose data
-        the SDK redacts are not passed.
+        Only the type is passed, never the exception, because the exception can hold
+        sensitive data. Errors whose data the SDK redacts report their type too. The SDK
+        does not store the type on the span or add it to the export.
         """
         return None
 
-    def on_trace_exception(self, trace: "Trace", exception: BaseException) -> None:
-        """Receive the exception that ended a trace, just before `on_trace_end`.
+    def on_trace_exception(self, trace: "Trace", exception_type: "type[BaseException]") -> None:
+        """Receive the type of the exception that ended a trace, just before `on_trace_end`.
 
         Override this method on a `TracingProcessor` subclass to opt in. It covers
         `with trace(...)` blocks and traces the runner creates for `Runner.run`,
-        `Runner.run_sync` and `Runner.run_streamed`. For a streamed run it is the run's
-        terminating exception, including one the stream raises to the caller later, such
-        as `MaxTurnsExceeded`. It fires at most once per trace and never for
-        `GeneratorExit`. The same privacy notes as `on_span_exception` apply.
+        `Runner.run_sync` and `Runner.run_streamed`. For a streamed run it is the type of
+        the run's terminating exception, including one the stream raises to the caller
+        later, such as `MaxTurnsExceeded`. It fires at most once per trace and never for
+        `GeneratorExit`. Like `on_span_exception`, it passes only the type.
         """
         return None
 
