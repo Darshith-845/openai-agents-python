@@ -13,6 +13,7 @@ from ..logger import logger
 from . import util
 from .processor_interface import TracingProcessor
 from .scope import Scope
+from .spans import _notify_exception, _reportable_exception
 
 
 def _finish_on_generator_exit(trace: Trace) -> None:
@@ -387,6 +388,15 @@ class ReattachedTrace(Trace):
         }
 
 
+def report_trace_exception(trace: Trace | None, exception: BaseException | None) -> None:
+    """Tell opted-in processors which exception is ending `trace`, before it finishes.
+
+    Only traces that send `on_trace_end` report one, so reattached and no-op traces skip it.
+    """
+    if isinstance(trace, TraceImpl):
+        trace._report_exception(exception)
+
+
 def reattach_trace(trace_state: TraceState, *, tracing_api_key: str | None = None) -> Trace | None:
     """Build a live trace context from persisted state without notifying processors."""
     if trace_state.trace_id is None:
@@ -497,6 +507,7 @@ class TraceImpl(Trace):
         "_prev_context_token",
         "_processor",
         "_started",
+        "_exception_reported",
     )
 
     def __init__(
@@ -516,6 +527,7 @@ class TraceImpl(Trace):
         self._prev_context_token: contextvars.Token[Trace | None] | None = None
         self._processor = processor
         self._started = False
+        self._exception_reported = False
 
     @property
     def trace_id(self) -> str:
@@ -563,7 +575,15 @@ class TraceImpl(Trace):
         if exc_type is GeneratorExit:
             _finish_on_generator_exit(self)
         else:
+            self._report_exception(exc_val)
             self.finish(reset_current=True)
+
+    def _report_exception(self, exception: BaseException | None) -> None:
+        exception = _reportable_exception(exception)
+        if exception is None or self._exception_reported or not self._started:
+            return
+        self._exception_reported = True
+        _notify_exception(self._processor, "on_trace_exception", self, exception)
 
     def export(self) -> dict[str, Any] | None:
         return {

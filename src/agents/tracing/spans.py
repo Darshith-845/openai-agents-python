@@ -28,6 +28,43 @@ class SpanError(TypedDict):
     data: dict[str, Any] | None
 
 
+def _reportable_exception(exception: BaseException | None) -> BaseException | None:
+    """Return the exception to pass to `on_span_exception` / `on_trace_exception`, if any.
+
+    ``GeneratorExit`` is how a closed generator unwinds, not a failure. An error marked
+    as data-redacted must not reach processors, because the runner replaces it with a
+    safe copy before the caller sees it.
+    """
+    if exception is None or isinstance(exception, GeneratorExit):
+        return None
+    from ..exceptions import _is_error_data_redacted
+
+    if _is_error_data_redacted(exception):
+        return None
+    return exception
+
+
+def _notify_exception(processor: Any, method_name: str, target: Any, exception: Any) -> None:
+    # Reporting must never replace the exception that is already unwinding.
+    callback = getattr(processor, method_name, None)
+    if callback is None:
+        return
+    try:
+        callback(target, exception)
+    except Exception:
+        logger.error("Error in trace processor during %s", method_name)
+
+
+def report_span_exception(span: Span[Any] | None, exception: BaseException | None) -> None:
+    """Tell opted-in processors which exception is ending `span`, before it finishes.
+
+    The runner calls this for spans it finishes by hand while an exception unwinds. Spans
+    used as context managers report their own exception on exit. No-op spans do nothing.
+    """
+    if isinstance(span, SpanImpl):
+        span._report_exception(exception)
+
+
 def _finish_on_generator_exit(span: Span[Any]) -> None:
     """Finish a span whose ``with`` block is unwinding because of ``GeneratorExit``.
 
@@ -299,6 +336,7 @@ class SpanImpl(Span[TSpanData]):
         "_span_data",
         "_tracing_api_key",
         "_trace_metadata",
+        "_exception_reported",
     )
 
     def __init__(
@@ -322,6 +360,7 @@ class SpanImpl(Span[TSpanData]):
         self._span_data = span_data
         self._tracing_api_key = tracing_api_key
         self._trace_metadata = trace_metadata
+        self._exception_reported = False
 
     @property
     def trace_id(self) -> str:
@@ -368,7 +407,20 @@ class SpanImpl(Span[TSpanData]):
         if exc_type is GeneratorExit:
             _finish_on_generator_exit(self)
         else:
+            self._report_exception(exc_val)
             self.finish(reset_current=True)
+
+    def _report_exception(self, exception: BaseException | None) -> None:
+        exception = _reportable_exception(exception)
+        if (
+            exception is None
+            or self._exception_reported
+            or self._started_at is None
+            or self._ended_at is not None
+        ):
+            return
+        self._exception_reported = True
+        _notify_exception(self._processor, "on_span_exception", self, exception)
 
     def set_error(self, error: SpanError) -> None:
         self._error = error

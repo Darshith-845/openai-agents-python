@@ -115,6 +115,8 @@ from ..tracing.provider import (
     _start_runner_agent_span,
 )
 from ..tracing.span_data import AgentSpanData, TaskSpanData
+from ..tracing.spans import report_span_exception
+from ..tracing.traces import report_trace_exception
 from ..usage import (
     Usage,
     _extract_raw_usage_snapshot,
@@ -1728,14 +1730,16 @@ async def start_streaming(
                 wrapper=streamed_result.context_wrapper,
             )
             streamed_result._current_turn_persisted_item_count += saved_count
-    except BaseException:
+    except BaseException as error:
         if current_task_span is not None:
             attach_usage_to_span(
                 current_task_span,
                 task_usage_delta(context_wrapper.usage),
             )
+            report_span_exception(current_task_span, error)
             current_task_span.finish(reset_current=True)
         if streamed_result.trace is not None:
+            report_trace_exception(streamed_result.trace, error)
             streamed_result.trace.finish(reset_current=True)
         if not streamed_result.is_complete:
             streamed_result.is_complete = True
@@ -1772,6 +1776,7 @@ async def start_streaming(
     if is_resumed_state and run_state is not None and (owner := _current_owner()) is not None:
         owner.resume = _ResumeProgress(run_state)
     delivered = None
+    run_exception: BaseException | None = None
     try:
         while True:
             await _begin_ordinary_turn(run_state)
@@ -2226,6 +2231,8 @@ async def start_streaming(
                 if handler_result is None:
                     if handler_configured:
                         streamed_result._max_turns_handled = False
+                    # The stream raises this later; keep it so tracing can report it now.
+                    streamed_result._max_turns_error = max_turns_error
                     streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
                     break
 
@@ -2415,6 +2422,7 @@ async def start_streaming(
                 )
                 if current_turn_span is not None:
                     current_turn_span.start(mark_as_current=True)
+                turn_exception: BaseException | None = None
                 partial_tool_results: list[SingleStepResult] = []
                 try:
                     if (
@@ -2469,6 +2477,7 @@ async def start_streaming(
                         run_state._current_step = NextStepRunAgain()
                     continue
                 except (Exception, asyncio.CancelledError) as tool_error:
+                    turn_exception = tool_error
                     if isinstance(tool_error, asyncio.CancelledError):
                         record_cancelled_steer(
                             run_state, steer, current_turn, streamed_result.current_turn
@@ -2556,6 +2565,9 @@ async def start_streaming(
                         except Exception:
                             logger.warning("Failed to save completed tools after a tool error")
                     raise
+                except BaseException as error:
+                    turn_exception = error
+                    raise
                 finally:
                     if pending_input_admission_items and server_conversation_tracker is not None:
                         discard_unaccepted_input(
@@ -2569,6 +2581,7 @@ async def start_streaming(
                             current_turn_span,
                             turn_usage_delta(context_wrapper.usage),
                         )
+                        report_span_exception(current_turn_span, turn_exception)
                         current_turn_span.finish(reset_current=True)
                 logger.debug(
                     "Turn %s complete, next_step type=%s",
@@ -2842,6 +2855,7 @@ async def start_streaming(
         if _in_run_scope() and pending_checks is not None and not pending_checks.done():
             await asyncio.wait((pending_checks,))
     except AgentsException as exc:
+        run_exception = exc
         streamed_result.is_complete = True
         streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
         if _is_error_data_redacted(exc):
@@ -2866,6 +2880,7 @@ async def start_streaming(
             )
         raise
     except Exception as e:
+        run_exception = e
         if _is_error_data_redacted(e):
             _detach_data_redacted_error_traceback(e)
         else:
@@ -2878,6 +2893,7 @@ async def start_streaming(
         streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
         raise
     except BaseException as error:
+        run_exception = error
         if _is_error_data_redacted(error):
             _detach_data_redacted_error_traceback(error)
         if _is_tool_local_cancellation(error) and streamed_result._tool_error_selected:
@@ -2931,20 +2947,46 @@ async def start_streaming(
                 )
             finally:
                 _reset_runner_agent_span(runner_span_token)
+                terminating_exception = _streamed_terminating_exception(
+                    streamed_result, run_exception
+                )
                 if current_span is not None:
+                    report_span_exception(current_span, terminating_exception)
                     current_span.finish(reset_current=True)
                 if current_task_span is not None:
                     attach_usage_to_span(
                         current_task_span,
                         task_usage_delta(context_wrapper.usage),
                     )
+                    report_span_exception(current_task_span, terminating_exception)
                     current_task_span.finish(reset_current=True)
                 if streamed_result.trace is not None:
+                    report_trace_exception(streamed_result.trace, terminating_exception)
                     streamed_result.trace.finish(reset_current=True)
 
                 if not streamed_result.is_complete:
                     streamed_result.is_complete = True
                     streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
+
+
+def _streamed_terminating_exception(
+    streamed_result: RunResultStreaming, raised: BaseException | None
+) -> BaseException | None:
+    """Return the exception that ends a streamed run, as the stream's caller will see it.
+
+    An error raised out of the run loop wins, because `stream_events()` reads it from the
+    task. A cancelled task has no exception to read, so a stored error comes next, then the
+    cancellation itself. A run that stopped at max turns raises later from the stream.
+    """
+    if raised is not None and not isinstance(raised, asyncio.CancelledError):
+        return raised
+    if streamed_result._stored_exception is not None:
+        return streamed_result._stored_exception
+    if raised is not None:
+        return raised
+    if streamed_result._max_turns_error is not None and not streamed_result._max_turns_handled:
+        return streamed_result._max_turns_error
+    return None
 
 
 def _has_hosted_mcp(tools: list[Tool], items: list[TResponseInputItem]) -> bool:

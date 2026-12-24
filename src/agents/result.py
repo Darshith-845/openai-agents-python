@@ -792,6 +792,7 @@ class RunResultStreaming(RunResultBase):
     _output_guardrails_task: asyncio.Task[Any] | None = field(default=None, repr=False)
     _live_output_unverified: bool = field(default=False, init=False, repr=False)
     _stored_exception: BaseException | None = field(default=None, repr=False)
+    _max_turns_error: MaxTurnsExceeded | None = field(default=None, repr=False)
     _tool_error_selected: bool = field(default=False, init=False, repr=False)
     """A selected tool error owns failure reporting while its input verdict settles."""
     _cancel_mode: Literal["none", "immediate", "after_turn"] = field(default="none", repr=False)
@@ -1359,7 +1360,9 @@ class RunResultStreaming(RunResultBase):
             and self.current_turn > self.max_turns
             and not self._max_turns_handled
         ):
-            max_turns_exc = MaxTurnsExceeded(f"Max turns ({self.max_turns}) exceeded")
+            max_turns_exc = self._max_turns_error or MaxTurnsExceeded(
+                f"Max turns ({self.max_turns}) exceeded"
+            )
             max_turns_exc.run_data = self._create_error_details()
             self._stored_exception = max_turns_exc
             self._stored_failure_stage = None

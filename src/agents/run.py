@@ -226,6 +226,7 @@ from .tracing.config import include_task_and_turn_spans
 from .tracing.context import TraceCtxManager, create_trace_for_run
 from .tracing.provider import _reset_runner_agent_span, _start_runner_agent_span
 from .tracing.span_data import AgentSpanData, TaskSpanData
+from .tracing.spans import report_span_exception
 from .util import _error_tracing
 from .util._asyncio_tasks import _consume_future_exception
 
@@ -1211,12 +1212,13 @@ class AgentRunner:
 
                 if not sandbox_runtime.enabled:
                     await save_initial_input()
-            except BaseException:
+            except BaseException as error:
                 if current_task_span is not None:
                     attach_usage_to_span(
                         current_task_span,
                         task_usage_delta(context_wrapper.usage),
                     )
+                    report_span_exception(current_task_span, error)
                     current_task_span.finish(reset_current=True)
                 raise
 
@@ -1992,6 +1994,7 @@ class AgentRunner:
                     )
                     if current_turn_span is not None:
                         current_turn_span.start(mark_as_current=True)
+                    turn_exception: BaseException | None = None
                     partial_tool_results: list[SingleStepResult] = []
                     tool_error_selected = False
 
@@ -2184,6 +2187,9 @@ class AgentRunner:
                                 on_tool_execution_error=partial_tool_results.append,
                             )
                     except (Exception, asyncio.CancelledError) as error:
+                        turn_exception = (
+                            error.error if isinstance(error, _ToolTaskCancellation) else error
+                        )
                         if isinstance(
                             error, asyncio.CancelledError
                         ) and not _is_tool_local_cancellation(error):
@@ -2240,6 +2246,9 @@ class AgentRunner:
                                 _reraise_redacted_task_cancellation(error.error)
                             raise error.error from None
                         raise
+                    except BaseException as error:
+                        turn_exception = error
+                        raise
                     finally:
                         if (
                             pending_input_admission_items
@@ -2256,6 +2265,7 @@ class AgentRunner:
                                 current_turn_span,
                                 turn_usage_delta(context_wrapper.usage),
                             )
+                            report_span_exception(current_turn_span, turn_exception)
                             current_turn_span.finish(reset_current=True)
 
                     # Start hooks should only run on the first turn unless reset by a handoff.
@@ -2866,12 +2876,14 @@ class AgentRunner:
                             finally:
                                 _reset_runner_agent_span(runner_span_token)
                                 if current_span is not None:
+                                    report_span_exception(current_span, run_exception)
                                     current_span.finish(reset_current=True)
                                 if current_task_span is not None:
                                     attach_usage_to_span(
                                         current_task_span,
                                         task_usage_delta(context_wrapper.usage),
                                     )
+                                    report_span_exception(current_task_span, run_exception)
                                     current_task_span.finish(reset_current=True)
 
     def run_sync(
